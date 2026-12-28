@@ -1,0 +1,78 @@
+name: Publish APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify and publish APK
+        env:
+          FILEBIN_FOLDER_URL: "https://filebin.net/q8w2m4ka"
+          FILEBIN_ARCHIVE_URL: "https://filebin.net/q8w2m4ka/almushaf-2.0.1.apk.zip"
+          EXPECTED_APK_SIZE: "157697957"
+          EXPECTED_APK_SHA256: "851003a6302af9a25596e9c21ec07fb4bcf73121de4599198e871d93f9af3151"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cookie_jar="$(mktemp)"
+          archive_file="$RUNNER_TEMP/almushaf-2.0.1.apk.zip"
+          apk_file="$RUNNER_TEMP/app-release-signed.apk"
+          trap 'rm -f "$cookie_jar" "$archive_file" "$apk_file"' EXIT
+
+          curl --fail --silent --show-error \
+            --cookie-jar "$cookie_jar" \
+            --output /dev/null \
+            "$FILEBIN_FOLDER_URL"
+          curl --fail --silent --show-error --location \
+            --cookie "$cookie_jar" \
+            --output "$archive_file" \
+            "$FILEBIN_ARCHIVE_URL"
+
+          python3 - "$archive_file" "$apk_file" <<'PY'
+          import hashlib
+          import os
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          archive_path = Path(sys.argv[1])
+          apk_path = Path(sys.argv[2])
+          expected_size = int(os.environ['EXPECTED_APK_SIZE'])
+          expected_sha256 = os.environ['EXPECTED_APK_SHA256']
+
+          with zipfile.ZipFile(archive_path) as archive:
+              names = archive.namelist()
+              if names != ['almushaf-2.0.1.apk']:
+                  raise SystemExit('Unexpected ZIP contents')
+              info = archive.getinfo(names[0])
+              if info.file_size != expected_size:
+                  raise SystemExit('APK member size mismatch')
+              digest = hashlib.sha256()
+              actual_size = 0
+              with archive.open(info) as source, apk_path.open('wb') as output:
+                  while True:
+                      chunk = source.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      actual_size += len(chunk)
+                      digest.update(chunk)
+                      output.write(chunk)
+
+          actual_sha256 = digest.hexdigest()
+          if actual_size != expected_size:
+              raise SystemExit('Extracted APK size mismatch')
+          if actual_sha256 != expected_sha256:
+              raise SystemExit('APK SHA-256 mismatch')
+          print(f'Verified APK: {actual_size} bytes; SHA-256 {actual_sha256}')
+          PY
+
+          gh release create v2.0.1 "$apk_file" \
+            --title "v2.0.1" \
+            --target "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY"
